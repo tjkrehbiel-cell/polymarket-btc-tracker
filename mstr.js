@@ -662,7 +662,7 @@
         const eventRelevant = isMstrText(`${ev.title || ""} ${ev.slug || ""}`);
         const slim = A.slimEvent(ev);
         if (!eventRelevant) {
-          slim.markets = slim.markets.filter((m) => isMstrText(polyBlob(ev, m)));
+          slim.markets = slim.markets.filter((m) => isMstrText(`${m.question || ""} ${m.groupItemTitle || ""} ${m.slug || ""}`));
           slim.volume24hr = slim.markets.reduce((n, m) => n + (m.volume24hr || 0), 0);
           if (slim.markets.length === 1) slim.title = slim.markets[0].question || slim.title;
         }
