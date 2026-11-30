@@ -659,7 +659,7 @@
         if (!ev || ev.closed || !ev.slug || seen.has(ev.slug)) continue;
         const end = Date.parse(ev.endDate);
         if (Number.isFinite(end) && end < Date.now()) continue;
-        const eventRelevant = isMstrText(polyBlob(ev));
+        const eventRelevant = isMstrText(`${ev.title || ""} ${ev.slug || ""}`);
         const slim = A.slimEvent(ev);
         if (!eventRelevant) {
           slim.markets = slim.markets.filter((m) => isMstrText(polyBlob(ev, m)));
