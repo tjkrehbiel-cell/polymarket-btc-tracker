@@ -534,15 +534,43 @@
     paintOut();
   }
 
+  const POLY_GROUPS = [
+    ["price-target", "Price targets"],
+    ["btc-activity", "BTC purchases, sales and holdings"],
+    ["other", "Other MSTR markets"],
+  ];
+  function classifyMstr(ev) {
+    const t = `${ev.title || ""} ${ev.slug || ""}`.toLowerCase();
+    if (/\bhit\b|reach|price will|what price|what will .+ hit/.test(t)) return "price-target";
+    if (/(purchase|buying|buys|holding|holds|selling|sells|sold)/.test(t) && /btc|bitcoin/.test(t)) return "btc-activity";
+    return "other";
+  }
   function paintPoly() {
     const el = root.querySelector("#m-poly");
     if (!el) return;
     const list = S.poly;
     let body;
     if (S.polyErr && !list.length) body = `<div class="empty">Couldn’t load Polymarket MSTR markets (${esc(S.polyErr)}).</div>`;
-    else if (!list.length) body = `<div class="empty">Loading MSTR markets…</div>`;
-    else body = list.map((ev) => A.renderEventCard(ev)).join("");
-    el.innerHTML = `<div class="section-h" id="m-poly-h"><h2>MSTR on Polymarket</h2><span class="meta">tap a % for the odds chart</span></div>${body}`;
+    else if (!list.length) body = `<div class="empty">No open MSTR markets right now.</div>`;
+    else {
+      const groups = {};
+      for (const ev of list) {
+        const k = ev.kind && ev.kind !== "other" ? ev.kind : classifyMstr(ev);
+        ev.kind = k;
+        (groups[k] || (groups[k] = [])).push(ev);
+      }
+      body = POLY_GROUPS.map(([k, label]) => {
+        const items = groups[k];
+        if (!items || !items.length) return "";
+        return `<div class="section-h" style="margin:14px 0 8px"><h3 style="margin:0;font-size:13px;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted)">${esc(label)}</h3><span class="meta">${items.length}</span></div>`
+          + items.map((ev) => A.renderEventCard(ev)).join("");
+      }).join("");
+      if (S.polyErr) body += `<p class="fine">Showing the last good list — refresh failed (${esc(S.polyErr)}).</p>`;
+    }
+    const meta = list.length
+      ? `${list.length} open · tap a % for the odds chart${S.polyAt ? " · updated " + ago(S.polyAt) : ""}`
+      : "tap a % for the odds chart";
+    el.innerHTML = `<div class="section-h" id="m-poly-h"><h2>MSTR on Polymarket</h2><span class="meta">${esc(meta)}</span></div>${body}`;
   }
 
   /* ---------- data ---------- */
@@ -590,20 +618,59 @@
     } catch { /* keep last */ }
   }
 
+  const POLY_TAGS = [101321, 101473, 101983, 101334]; // mstr, microstrategy, saylor, michael-saylor
+  const POLY_QUERIES = ["MSTR", "MicroStrategy", "Saylor", "Michael Saylor", "Strategy Inc", "MicroStrategy bitcoin", "MicroStrategy buys"];
+  const isMstrText = (s) => /\bmstr\b|microstrategy|micro[\s-]?strategy|saylor/i.test(s || "");
+  const polyBlob = (ev, m) => [ev && ev.title, ev && ev.slug, ev && ev.description, m && m.question, m && m.groupItemTitle, m && m.slug].filter(Boolean).join(" ");
+
+  async function fetchJson(url) {
+    const res = await fetch(url, { headers: { Accept: "application/json" }, cache: "no-store" });
+    if (!res.ok) throw new Error(`Gamma ${res.status}`);
+    return res.json();
+  }
+  async function fetchTagEvents(tagId) {
+    const all = [];
+    let cursor = null;
+    for (let page = 0; page < 5; page++) {
+      const qs = new URLSearchParams({
+        tag_id: String(tagId), closed: "false", limit: "50",
+        order: "volume24hr", ascending: "false",
+      });
+      if (cursor) qs.set("after_cursor", cursor);
+      const data = await fetchJson(`https://gamma-api.polymarket.com/events/keyset?${qs}`);
+      const evs = data.events || [];
+      all.push(...evs);
+      if (!evs.length || !data.next_cursor) break;
+      cursor = data.next_cursor;
+    }
+    return all;
+  }
+
   async function loadPoly() {
     try {
-      const qs = ["MSTR", "MicroStrategy"];
-      const res = await Promise.all(qs.map((q) => fetch(`https://gamma-api.polymarket.com/public-search?q=${q}&events_status=active&limit_per_type=12`).then((r) => r.json())));
+      const tagFetches = POLY_TAGS.map((id) => fetchTagEvents(id).catch(() => []));
+      const searchFetches = POLY_QUERIES.map((q) => fetchJson(
+        `https://gamma-api.polymarket.com/public-search?q=${encodeURIComponent(q)}&events_status=active&limit_per_type=50`
+      ).then((r) => r.events || []).catch(() => []));
+      const packs = await Promise.all([...tagFetches, ...searchFetches]);
+      if (!packs.some((p) => p && p.length)) throw new Error("no MSTR events returned");
       const seen = new Map();
-      for (const r of res) for (const ev of (r.events || [])) {
-        if (ev.closed || !ev.slug || seen.has(ev.slug)) continue;
-        if (Date.parse(ev.endDate) < Date.now()) continue;
-        if (!/mstr|microstrategy|strategy|saylor/i.test(ev.title || "")) continue;
+      for (const evs of packs) for (const ev of evs) {
+        if (!ev || ev.closed || !ev.slug || seen.has(ev.slug)) continue;
+        const end = Date.parse(ev.endDate);
+        if (Number.isFinite(end) && end < Date.now()) continue;
+        const eventRelevant = isMstrText(polyBlob(ev));
         const slim = A.slimEvent(ev);
-        slim.kind = "other";
-        if (slim.markets.length) seen.set(ev.slug, slim);
+        if (!eventRelevant) {
+          slim.markets = slim.markets.filter((m) => isMstrText(polyBlob(ev, m)));
+          slim.volume24hr = slim.markets.reduce((n, m) => n + (m.volume24hr || 0), 0);
+          if (slim.markets.length === 1) slim.title = slim.markets[0].question || slim.title;
+        }
+        if (!slim.markets.length) continue;
+        slim.kind = classifyMstr(slim);
+        seen.set(ev.slug, slim);
       }
-      S.poly = [...seen.values()].sort((a, b) => (b.volume24hr || 0) - (a.volume24hr || 0) || Date.parse(a.endDate) - Date.parse(b.endDate)).slice(0, 8);
+      S.poly = [...seen.values()].sort((a, b) => (b.volume24hr || 0) - (a.volume24hr || 0) || Date.parse(a.endDate) - Date.parse(b.endDate));
       S.polyErr = null; S.polyAt = Date.now();
     } catch (err) { S.polyErr = err.message; }
   }
@@ -615,7 +682,7 @@
     btn?.classList.add("spinning");
     try {
       await loadConfig();
-      await Promise.all([loadBtc(), opts.btcOnly ? null : loadSnap(), (!opts.btcOnly && Date.now() - S.polyAt > 4 * 60e3) ? loadPoly() : null]);
+      await Promise.all([loadBtc(), opts.btcOnly ? null : loadSnap(), opts.btcOnly ? null : loadPoly()]);
     } catch (err) {
       S.snapErr = err.message;
     } finally {
