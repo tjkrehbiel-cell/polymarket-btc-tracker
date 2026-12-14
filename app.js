@@ -698,6 +698,7 @@
     if (tabBtn) { setTab(tabBtn.getAttribute("data-tab")); return; }
     const sheetMode = e.target.closest("[data-sheet-mode]");
     if (sheetMode) { sheet.mode = sheetMode.getAttribute("data-sheet-mode"); paintSheet(); return; }
+    if (e.target.closest("[data-sheet-retry]")) { if (sheet.mode === "own") paintSheet(); return; }
     const sheetIv = e.target.closest("[data-sheet-iv]");
     if (sheetIv) { sheet.iv = sheetIv.getAttribute("data-sheet-iv"); paintSheet(); return; }
     const allShort = e.target.closest("[data-all-short]");
@@ -734,7 +735,8 @@
 
   /* ---------- Odds chart sheet ---------- */
   const sheet = { cur: null, mode: "embed", iv: "1w", seq: 0 };
-  const IVS = [["1d", "1D", 15], ["1w", "1W", 60], ["1m", "1M", 240], ["max", "All", 720]];
+  // [interval, label, bucket_seconds] - data-api v2 bucket widths match the old CLOB fidelity (minutes).
+  const IVS = [["1d", "1D", 900], ["1w", "1W", 3600], ["1m", "1M", 14400], ["max", "All", 43200]];
 
   function embedUrl(slug) {
     const q = new URLSearchParams({ market: slug, features: "volume", theme: "dark", showChart: "true", showVolume: "true", showBorder: "false" });
@@ -786,11 +788,68 @@
 
   async function yesTokenFor(c) {
     const yi = Math.max(0, (c.outcomes || []).findIndex((o) => /^yes$/i.test(o)));
-    if (c.tokens && c.tokens[yi]) return c.tokens[yi];
+    const own = asList(c.tokens);
+    if (own[yi]) return String(own[yi]);
     const res = await fetch(`https://gamma-api.polymarket.com/markets?slug=${encodeURIComponent(c.marketSlug)}`);
+    if (!res.ok) throw new Error(`Market lookup failed (HTTP ${res.status})`);
     const d = await res.json();
     const ids = asList(d[0] && d[0].clobTokenIds);
-    return ids[0];
+    return ids[yi] ? String(ids[yi]) : (ids[0] ? String(ids[0]) : null);
+  }
+
+  /* Price history: Polymarket retired clob.polymarket.com/prices-history (HTTP 410) in Dec 2026.
+     The replacement is data-api v2, which takes token_id (not market) and returns
+     { data: [{ timestamp (epoch s), price, resolution_seconds }], pagination }. CORS: allow-origin *. */
+  const HISTORY_URL = "https://data-api.polymarket.com/v2/prices-history";
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  async function fetchJsonRetry(url, tries = 3) {
+    let last = null;
+    for (let i = 0; i < tries; i++) {
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (res.ok) return await res.json();
+        let detail = "";
+        try { const j = await res.json(); detail = j && j.error ? ": " + String(j.error).slice(0, 120) : ""; } catch { /* ignore */ }
+        last = new Error("HTTP " + res.status + detail);
+        last.status = res.status;
+        if (res.status < 500 && res.status !== 429 && res.status !== 408) throw last;
+      } catch (err) {
+        if (err && err.status && err.status < 500 && err.status !== 429 && err.status !== 408) throw err;
+        last = err && err.status ? err : new Error("network error" + (err && err.message ? ": " + err.message : ""));
+      }
+      if (i < tries - 1) await sleep(600 * (i + 1));
+    }
+    throw last || new Error("unknown error");
+  }
+
+  function histTime(t) {
+    if (typeof t === "number") return t < 1e12 ? t * 1000 : t;
+    const n = Number(t);
+    if (Number.isFinite(n)) return n < 1e12 ? n * 1000 : n;
+    return Date.parse(t);
+  }
+
+  async function fetchHistory(token, iv) {
+    const pts = [];
+    let cursor = null;
+    for (let page = 0; page < 10; page++) {
+      const q = new URLSearchParams({ token_id: token, interval: iv[0], bucket_seconds: String(iv[2]) });
+      if (cursor) q.set("cursor", cursor);
+      const data = await fetchJsonRetry(HISTORY_URL + "?" + q);
+      // Accept the v2 shape ({ data }) and, defensively, the legacy shape ({ history }).
+      const rows = Array.isArray(data && data.data) ? data.data : Array.isArray(data && data.history) ? data.history : [];
+      for (const h of rows) {
+        const t = histTime(h.timestamp != null ? h.timestamp : h.t);
+        const p = Number(h.price != null ? h.price : h.p) * 100;
+        if (Number.isFinite(t) && Number.isFinite(p)) pts.push({ t, p });
+      }
+      const pg = data && data.pagination;
+      if (!pg || !pg.has_more || !pg.next_cursor) break;
+      cursor = pg.next_cursor;
+    }
+    pts.sort((a, b) => a.t - b.t);
+    return pts.filter((p, i) => i === 0 || p.t !== pts[i - 1].t);
   }
 
   async function loadOwnChart(seq) {
@@ -800,18 +859,16 @@
       const token = await yesTokenFor(c);
       if (!token) throw new Error("No price history for this market");
       const iv = IVS.find((x) => x[0] === sheet.iv) || IVS[1];
-      const url = `https://clob.polymarket.com/prices-history?market=${encodeURIComponent(token)}&interval=${iv[0]}&fidelity=${iv[2]}`;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`History ${res.status}`);
-      const data = await res.json();
+      let pts = await fetchHistory(token, iv);
+      // Young markets: "max" defaults to 12-hour buckets and can return a single point. Retry finer.
+      if (pts.length < 2 && iv[0] === "max") pts = await fetchHistory(token, ["max", "All", 600]);
       if (seq !== sheet.seq || !box()) return;
-      const pts = (data.history || []).map((h) => ({ t: h.t * 1000, p: h.p * 100 }));
-      if (pts.length < 2) { box().innerHTML = `<div class="empty">Not enough history yet for this market.</div>`; return; }
+      if (pts.length < 2) { box().innerHTML = '<div class="empty">Not enough history yet for this market in this range.</div>'; return; }
       box().innerHTML = drawChart(pts);
       wireScrub(box(), pts);
     } catch (err) {
       if (seq !== sheet.seq || !box()) return;
-      box().innerHTML = `<div class="empty">Couldn’t load chart (${esc(err.message)}).</div>`;
+      box().innerHTML = '<div class="empty">Couldn\u2019t load chart (' + esc(err.message) + ').<br><button type="button" class="chip" data-sheet-retry>Try again</button></div>';
     }
   }
 
