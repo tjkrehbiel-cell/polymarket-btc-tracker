@@ -179,6 +179,69 @@
     const yes = odds.find((o) => /^yes$/i.test(o.name));
     return yes ? yes.pct : (odds[0] ? odds[0].pct : null);
   }
+  function numOrNull(v) {
+    if (v == null || v === "") return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  /* ---------- Liquidity flags (no-trade / wide-spread) ----------
+     Gamma's outcomePrices is the bid/ask midpoint when the spread is wide, so thin or
+     never-traded brackets can show odds nobody traded at.
+     - No trades: total volume 0/absent, or lastTradePrice absent (Gamma omits it until a trade prints).
+     - Wide spread: bestAsk - bestBid > 0.10 (Polymarket's own display rule).
+     Markets from older cached snapshots lack liqKnown and stay unflagged until the next refresh. */
+  const WIDE_SPREAD = 0.10;
+  function liquidity(m) {
+    const none = { known: false, never: false, wide: false, flag: null, bid: null, ask: null, last: null };
+    if (!m || !m.liqKnown) return none;
+    const vol = Number(m.volume) || 0;
+    const last = numOrNull(m.lastTradePrice);
+    const bid = numOrNull(m.bestBid);
+    const ask = numOrNull(m.bestAsk);
+    const never = vol <= 0 || last == null;
+    const spread = bid != null && ask != null ? ask - bid : null;
+    const wide = spread != null && spread > WIDE_SPREAD + 1e-9;
+    const flag = never ? "none" : (wide ? "wide" : null);
+    return { known: true, never, wide, flag, bid, ask, last: never ? null : last, spread };
+  }
+  function fmtCents(p) {
+    if (p == null || !Number.isFinite(p)) return null;
+    const c = Math.round(p * 1000) / 10;
+    return (Number.isInteger(c) ? String(c) : c.toFixed(1)) + "¢";
+  }
+  function quoteRange(l) {
+    const b = fmtCents(l.bid), a = fmtCents(l.ask);
+    if (b && a) return b + "–" + a;
+    if (a) return "ask " + a;
+    if (b) return "bid " + b;
+    return "";
+  }
+  function flagLabel(flag) {
+    return flag === "none" ? "No trades" : (flag === "wide" ? "Wide spread" : "");
+  }
+  function flagPill(l) {
+    if (!l.flag) return "";
+    const q = quoteRange(l);
+    const title = l.flag === "none"
+      ? "No trades yet" + (q ? "; quotes " + q : "") + ". The midpoint isn't a real price."
+      : "Bid–ask spread over 10¢" + (q ? " (" + q + ")" : "") + "; showing the last trade" + (l.last != null ? " (" + fmtPct(pct(l.last)) + ")" : "") + ".";
+    return '<span class="liq-pill ' + l.flag + '" title="' + esc(title) + '">' + flagLabel(l.flag) + "</span>";
+  }
+  function liqDetail(l) {
+    const q = quoteRange(l);
+    if (l.flag === "none") return '<span class="liq-detail">' + (q ? "Quotes " + esc(q) + " · " : "") + "midpoint not shown</span>";
+    if (l.flag === "wide") return '<span class="liq-detail">' + (q ? "Bid–ask " + esc(q) + " · " : "") + (l.last != null ? "showing last trade" : "") + "</span>";
+    return "";
+  }
+  // Headline Yes odds for a market: { text, kind: "mid" | "last" | "none" }
+  function yesHeadline(m) {
+    const l = liquidity(m);
+    if (l.flag === "none") return { text: "—", kind: "none", l };
+    if (l.flag === "wide" && l.last != null) return { text: fmtPct(pct(l.last)), kind: "last", l };
+    return { text: fmtPct(yesPct(m)), kind: "mid", l };
+  }
+
   function slimEvent(ev) {
     const markets = (ev.markets || [])
       .filter((m) => !m.closed)
@@ -191,6 +254,11 @@
         outcomePrices: asList(m.outcomePrices).map(Number),
         clobTokenIds: asList(m.clobTokenIds),
         volume24hr: Number(m.volume24hr) || 0,
+        volume: numOrNull(m.volumeNum != null ? m.volumeNum : m.volume),
+        bestBid: numOrNull(m.bestBid),
+        bestAsk: numOrNull(m.bestAsk),
+        lastTradePrice: numOrNull(m.lastTradePrice),
+        liqKnown: true,
         endDate: m.endDate || ev.endDate,
         active: m.active,
       }));
@@ -374,6 +442,10 @@
       title: label,
       tokens: m.clobTokenIds || [],
       outcomes: m.outcomes || [],
+      liq: {
+        liqKnown: !!m.liqKnown, volume: m.volume, bestBid: m.bestBid, bestAsk: m.bestAsk,
+        lastTradePrice: m.lastTradePrice, outcomePrices: m.outcomePrices, outcomes: m.outcomes,
+      },
     });
     return key;
   }
@@ -383,11 +455,30 @@
     if (!odds.length) return "";
     if (odds.length <= 2) {
       const key = chartKey(ev, m);
-      return `<div class="odds-row">${odds.map((o) => {
+      const l = liquidity(m);
+      const yi = Math.max(0, odds.findIndex((o) => /^yes$/i.test(o.name)));
+      const flagged = !!l.flag;
+      const row = `<div class="odds-row">${odds.map((o, i) => {
         const cls = /^yes$/i.test(o.name) ? "yes" : (/^no$/i.test(o.name) ? "no" : "yes");
-        if (!key) return `<div class="odd ${cls}"><span class="lab">${esc(o.name)}</span><span class="val">${fmtPct(o.pct)}</span></div>`;
-        return `<button type="button" class="odd ${cls}" data-chart="${esc(key)}" aria-label="Show odds chart: ${esc(o.name)} ${fmtPct(o.pct)}"><span class="lab">${esc(o.name)}</span><span class="val">${fmtPct(o.pct)}</span>${ICONS.chart}</button>`;
+        let val = fmtPct(o.pct);
+        let sub = "";
+        let aria = o.name + " " + val;
+        if (l.flag === "none") {
+          val = "—";
+          const q = i === yi ? quoteRange(l) : quoteRange({ bid: l.ask != null ? 1 - l.ask : null, ask: l.bid != null ? 1 - l.bid : null });
+          sub = q ? `<span class="sub">${esc(q)}</span>` : "";
+          aria = o.name + ": no trades" + (q ? ", quotes " + q : "");
+        } else if (l.flag === "wide" && l.last != null) {
+          const lp = pct(l.last);
+          val = fmtPct(i === yi ? lp : (odds.length === 2 ? 100 - lp : lp));
+          sub = `<span class="sub">last trade</span>`;
+          aria = o.name + " " + val + ", last trade, wide spread";
+        }
+        const inner = `<span class="lab">${esc(o.name)}</span><span class="valwrap"><span class="val">${val}</span>${sub}</span>`;
+        if (!key) return `<div class="odd ${cls}${flagged ? " flagged" : ""}">${inner}</div>`;
+        return `<button type="button" class="odd ${cls}${flagged ? " flagged" : ""}" data-chart="${esc(key)}" aria-label="Show odds chart: ${esc(aria)}">${inner}${ICONS.chart}</button>`;
       }).join("")}</div>`;
+      return row + (flagged ? `<div class="liq-line">${flagPill(l)}${liqDetail(l)}</div>` : "");
     }
     return renderStrikes({ markets: odds.map((o, i) => ({ ...m, id: `${m.id}-${i}`, question: o.name, groupItemTitle: o.name, outcomes: [o.name], outcomePrices: [o.pct != null ? o.pct / 100 : null] })) }, false);
   }
@@ -409,12 +500,29 @@
       const yp = yesPct(m);
       const label = m.groupItemTitle || m.question || "Yes";
       const ckey = allowPin ? chartKey(ev, m) : null;
+      const h = yesHeadline(m);
+      const l = h.l;
+      const q = quoteRange(l);
+      let inner, ariaOdds;
+      if (h.kind === "none") {
+        inner = `<span class="dash">—</span>` + (q ? `<small class="ba">${esc(q)}</small>` : "");
+        ariaOdds = "no trades" + (q ? ", quotes " + q : "");
+      } else if (h.kind === "last") {
+        inner = `${h.text}<small class="lt">last</small>`;
+        ariaOdds = h.text + ", last trade, wide spread";
+      } else {
+        inner = h.text;
+        ariaOdds = h.text;
+      }
+      const kcls = h.kind === "none" ? " liq-none" : (h.kind === "last" ? " liq-last" : "");
       const pctEl = ckey
-        ? `<button type="button" class="ypct" data-chart="${esc(ckey)}" aria-label="Show odds chart for ${esc(label)}">${fmtPct(yp)}${ICONS.chart}</button>`
-        : `<div class="ypct">${fmtPct(yp)}</div>`;
-      return `<div class="strike">
-        <div class="q" title="${esc(m.question || label)}">${esc(label)}</div>
-        <div class="bar" aria-hidden="true"><span style="width:${Math.max(0, Math.min(100, yp || 0))}%"></span></div>
+        ? `<button type="button" class="ypct${kcls}" data-chart="${esc(ckey)}" aria-label="Show odds chart for ${esc(label)}: ${esc(ariaOdds)}">${inner}${ICONS.chart}</button>`
+        : `<div class="ypct${kcls}">${inner}</div>`;
+      const barW = h.kind === "none" ? 0 : (h.kind === "last" ? pct(l.last) : (yp || 0));
+      const pill = l.flag ? `<div class="q-flag">${flagPill(l)}</div>` : "";
+      return `<div class="strike${l.flag ? " flagged" : ""}">
+        <div class="q" title="${esc(m.question || label)}">${esc(label)}${pill}</div>
+        <div class="bar${h.kind === "last" ? " last" : ""}" aria-hidden="true"><span style="width:${Math.max(0, Math.min(100, barW || 0))}%"></span></div>
         <div style="display:flex;align-items:center;gap:2px">
           ${pctEl}
           ${allowPin ? starBtn(ev, m) : ""}
@@ -646,10 +754,22 @@
           const no = odds.find((o) => /^no$/i.test(o.name)) || odds[1];
           const label = r.m.groupItemTitle && r.ev.title ? `${r.ev.title} — ${r.m.groupItemTitle}` : (r.m.question || r.ev.title);
           const link = EVENT_URL(r.ev.slug);
+          const h = yesHeadline(r.m);
+          const l = h.l;
+          const wq = quoteRange(l);
+          let big = fmtPct(yes ? yes.pct : null);
+          let side = `${yes ? esc(yes.name) : "Yes"}${no ? ` · ${esc(no.name)} ${fmtPct(no.pct)}` : ""}`;
+          if (h.kind === "none") {
+            big = `<span class="dash">—</span>${flagPill(l)}`;
+            side = `Yes: no trades${wq ? ` · quotes ${esc(wq)}` : ""}`;
+          } else if (h.kind === "last") {
+            big = `${h.text}${flagPill(l)}`;
+            side = `Yes ${h.text} last trade${wq ? ` · bid–ask ${esc(wq)}` : ""}`;
+          }
           return `<div class="widget-item">
             <p class="q"><a href="${esc(link)}" target="_blank" rel="noopener">${esc(label)}</a></p>
-            <div class="big">${fmtPct(yes ? yes.pct : null)}</div>
-            <div class="side">${yes ? esc(yes.name) : "Yes"}${no ? ` · ${esc(no.name)} ${fmtPct(no.pct)}` : ""} · ${esc(fmtEnd(r.m.endDate || r.ev.endDate))}</div>
+            <div class="big${h.kind === "none" ? " liq-none" : ""}">${big}</div>
+            <div class="side">${side} · ${esc(fmtEnd(r.m.endDate || r.ev.endDate))}</div>
           </div>`;
         }).join("")
       : `<div class="widget-empty">No pinned markets yet. Open the <a href="./">full tracker</a>, star the bets you care about, then come back here. Pins are saved on this device.</div>`;
@@ -773,6 +893,15 @@
       <button type="button" class="${sheet.mode === "embed" ? "on" : ""}" data-sheet-mode="embed">Polymarket chart</button>
       <button type="button" class="${sheet.mode === "own" ? "on" : ""}" data-sheet-mode="own">Built-in chart</button>
     </div>`;
+    const l = liquidity(c.liq);
+    let summary = "";
+    if (l.flag) {
+      const h = yesHeadline(c.liq);
+      const head = l.flag === "none"
+        ? `<span class="sheet-odds dim">Yes —</span>`
+        : `<span class="sheet-odds">Yes ${h.text}</span><span class="liq-detail">last trade</span>`;
+      summary = `<div class="sheet-liq">${head}${flagPill(l)}${liqDetail(l)}</div>`;
+    }
     let body;
     if (sheet.mode === "embed") {
       body = `<div class="embed-wrap"><iframe title="Polymarket odds chart" src="${esc(embedUrl(c.marketSlug))}" loading="eager" referrerpolicy="strict-origin-when-cross-origin"></iframe></div>
@@ -781,7 +910,7 @@
       body = `<div class="ivs">${IVS.map(([id, lab]) => `<button type="button" class="chip ${sheet.iv === id ? "active" : ""}" data-sheet-iv="${id}">${lab}</button>`).join("")}</div>
         <div class="own-chart" id="own-chart"><div class="empty">Loading chart…</div></div>`;
     }
-    document.getElementById("sheet-body").innerHTML = `${seg}${body}
+    document.getElementById("sheet-body").innerHTML = `${summary}${seg}${body}
       <a class="primary-link" href="${esc(link)}" target="_blank" rel="noopener">Open on Polymarket ↗</a>`;
     if (sheet.mode === "own") loadOwnChart(sheet.seq);
   }
@@ -864,15 +993,31 @@
       if (pts.length < 2 && iv[0] === "max") pts = await fetchHistory(token, ["max", "All", 600]);
       if (seq !== sheet.seq || !box()) return;
       if (pts.length < 2) { box().innerHTML = '<div class="empty">Not enough history yet for this market in this range.</div>'; return; }
-      box().innerHTML = drawChart(pts);
-      wireScrub(box(), pts);
+      const l = liquidity(c.liq);
+      box().innerHTML = drawChart(pts, l) + chartNote(l);
+      wireScrub(box(), pts, l);
     } catch (err) {
       if (seq !== sheet.seq || !box()) return;
       box().innerHTML = '<div class="empty">Couldn\u2019t load chart (' + esc(err.message) + ').<br><button type="button" class="chip" data-sheet-retry>Try again</button></div>';
     }
   }
 
-  function drawChart(pts) {
+  function chartNote(l) {
+    if (!l || !l.flag) return "";
+    const why = l.flag === "none" ? "no trading" : "only thin trading (bid–ask spread over 10¢)";
+    return `<p class="chart-note">${flagPill(l)} This line is quote midpoints with ${why}, so it doesn’t reflect real bets.</p>`;
+  }
+  function readoutPrefix(l) {
+    return l && l.flag ? "Midpoint" : "Yes";
+  }
+  function readoutSuffix(l) {
+    if (!l || !l.flag) return "";
+    if (l.flag === "none") return " · quote midpoint, no trades";
+    return " · quote midpoint" + (l.last != null ? ", last trade " + fmtPct(pct(l.last)) : "");
+  }
+
+  function drawChart(pts, l) {
+    const flagged = !!(l && l.flag);
     const W = 340, H = 210, L = 34, R = 8, T = 10, B = 22;
     const t0 = pts[0].t, t1 = pts[pts.length - 1].t;
     const ps = pts.map((p) => p.p);
@@ -888,7 +1033,7 @@
     const grid = ticks.map((v) => `<line x1="${L}" x2="${W - R}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}" class="g"/><text x="${L - 4}" y="${(y(v) + 3).toFixed(1)}" class="ax" text-anchor="end">${Math.round(v)}%</text>`).join("");
     const fmt = (ms) => new Date(ms).toLocaleDateString("en-US", { timeZone: TZ, month: "short", day: "numeric" });
     const last = pts[pts.length - 1];
-    return `<svg viewBox="0 0 ${W} ${H}" class="lc" role="img" aria-label="Yes odds over time, now ${fmtPct(last.p)}">
+    return `<svg viewBox="0 0 ${W} ${H}" class="lc${flagged ? " thin" : ""}" role="img" aria-label="${flagged ? "Quote midpoint" : "Yes odds"} over time, now ${fmtPct(last.p)}">
       ${grid}
       <path d="${area}" class="area"/><path d="${d}" class="line"/>
       <circle cx="${x(last.t).toFixed(1)}" cy="${y(last.p).toFixed(1)}" r="3.5" class="dot"/>
@@ -896,10 +1041,10 @@
       <circle class="cdot" r="4" style="display:none"/>
       <text x="${L}" y="${H - 6}" class="ax">${fmt(t0)}</text><text x="${W - R}" y="${H - 6}" class="ax" text-anchor="end">${fmt(t1)}</text>
     </svg>
-    <div class="scrub" id="scrub">Yes <b>${fmtPct(last.p)}</b> · latest · drag across the chart to read past odds</div>`;
+    <div class="scrub${flagged ? " thin" : ""}" id="scrub">${readoutPrefix(l)} <b>${fmtPct(last.p)}</b> · latest${readoutSuffix(l)} · drag across the chart to read past ${flagged ? "midpoints" : "odds"}</div>`;
   }
 
-  function wireScrub(root, pts) {
+  function wireScrub(root, pts, l) {
     const svg = root.querySelector("svg");
     const out = root.querySelector("#scrub");
     if (!svg) return;
@@ -921,7 +1066,7 @@
       const cy = T + (1 - (best.p - lo) / (hi - lo)) * (H - T - B);
       cross.setAttribute("x1", cx); cross.setAttribute("x2", cx); cross.style.display = "";
       cdot.setAttribute("cx", cx); cdot.setAttribute("cy", cy); cdot.style.display = "";
-      out.innerHTML = `Yes <b>${fmtPct(best.p)}</b> · ${new Date(best.t).toLocaleString("en-US", { timeZone: TZ, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} CT`;
+      out.innerHTML = `${readoutPrefix(l)} <b>${fmtPct(best.p)}</b> · ${new Date(best.t).toLocaleString("en-US", { timeZone: TZ, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} CT${readoutSuffix(l)}`;
     };
     svg.style.touchAction = "none";
     svg.addEventListener("pointerdown", move);
